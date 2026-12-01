@@ -31,6 +31,7 @@ public:
             YamlRead<int>(        driver_config["lidar_udp_type"], "speed",                   driver_param.input_param.speed, -1);
             YamlRead<float>(      driver_config["lidar_udp_type"], "recv_point_cloud_timeout",driver_param.input_param.recv_point_cloud_timeout, -1);
             YamlRead<float>(      driver_config["lidar_udp_type"], "ptc_connect_timeout",     driver_param.input_param.ptc_connect_timeout, -1);
+            YamlRead<float>(      driver_config["lidar_udp_type"], "ptc_retry_timeout",       driver_param.input_param.ptc_retry_timeout, 0);
             int ptc_mode;
             YamlRead<int>(        driver_config["lidar_udp_type"], "ptc_mode",                ptc_mode, 0);
             driver_param.input_param.ptc_mode = PtcMode(ptc_mode);

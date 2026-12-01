@@ -143,6 +143,8 @@ typedef struct InputParam
   // timeout
   float recv_point_cloud_timeout = -1; //(s), <0 : not timeout 
   float ptc_connect_timeout = -1; //(s), <0 : not timeout 
+  // (s) keep retrying the standby/operation command and the correction download this long; 0: try once
+  float ptc_retry_timeout = 0;
 
 
   bool send_packet_ros;

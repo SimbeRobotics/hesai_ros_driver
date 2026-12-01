@@ -39,6 +39,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <stdint.h>
 #include <stdio.h>
 #include <chrono>
+#include <functional>
 #include "lidar_types.h"
 #include "ptc_client.h"
 #include "tcp_client.h"
@@ -307,7 +308,7 @@ public:
               break;
             }
           }
-          if (LoadCorrectionForUdpParser() == -1) {
+          if (!RetryPtc(param.input_param.ptc_retry_timeout, [&]() { return LoadCorrectionForUdpParser() != -1; })) {
             LogError("---Failed to obtain correction file from lidar!---");
             LoadCorrectionFile(param.input_param.correction_file_path);
           }
@@ -358,6 +359,18 @@ public:
       return res;
   }
 
+  // Calls attempt until it succeeds or timeout_s has passed (at least once), one second apart
+  bool RetryPtc(float timeout_s, const std::function<bool()>& attempt) {
+    auto start = std::chrono::steady_clock::now();
+    while (true) {
+      if (attempt()) return true;
+      std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+      if (!init_running || elapsed.count() >= timeout_s) return false;
+      LogWarning("ptc command failed, retrying");
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+  }
+
   void InitSetPtc(const DriverParam param) {
     while(init_running) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -365,7 +378,10 @@ public:
       init_finish_[PtcInitFinish] = true;
       LogDebug("finish 1: ptc connection successfully");
       if (param.input_param.standby_mode != -1) {
-        if (ptc_client_->SetStandbyMode(param.input_param.standby_mode)) {
+        // A lidar waking from standby rejects commands for a few seconds
+        bool set_mode = RetryPtc(param.input_param.ptc_retry_timeout,
+                                 [&]() { return ptc_client_->SetStandbyMode(param.input_param.standby_mode); });
+        if (set_mode) {
           LogInfo("set standby mode successed!");
         } else {
           LogWarning("set standby mode failed!");

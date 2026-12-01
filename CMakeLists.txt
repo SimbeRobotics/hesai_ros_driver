@@ -331,6 +331,10 @@ if($ENV{ROS_VERSION} MATCHES "2")
           rviz
           config
           DESTINATION share/${PROJECT_NAME})
+  # Generic per-model angle corrections, the fallback when the lidar cannot provide its own
+  install(DIRECTORY
+          src/driver/HesaiLidar_SDK_2.0/correction
+          DESTINATION share/${PROJECT_NAME})
 
   ament_package()
 
