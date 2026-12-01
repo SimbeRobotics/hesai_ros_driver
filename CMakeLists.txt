@@ -290,6 +290,35 @@ if($ENV{ROS_VERSION} MATCHES "2")
     rosidl_target_interfaces(hesai_ros_driver_node  ${PROJECT_NAME} "rosidl_typesupport_cpp")
   endif()
 
+  # Composable node, loads into a component container as hesai_ros_driver::HesaiRosDriverComponent
+  find_package(rclcpp_components REQUIRED)
+  add_library(hesai_ros_driver_component SHARED node/hesai_ros_driver_component.cc)
+  target_link_libraries(hesai_ros_driver_component
+    ${YAML_CPP_LIBRARIES}
+    ${Boost_LIBRARIES}
+    ${LIB_TARGETS}
+    rclcpp::rclcpp
+    rclcpp_components::component
+    ${sensor_msgs_TARGETS}
+    ${std_msgs_TARGETS})
+  if(COMMAND rosidl_get_typesupport_target)
+    target_link_libraries(hesai_ros_driver_component "${cpp_typesupport_target}")
+  else()
+    rosidl_target_interfaces(hesai_ros_driver_component ${PROJECT_NAME} "rosidl_typesupport_cpp")
+  endif()
+  target_include_directories(hesai_ros_driver_component PRIVATE
+    src/manager
+    src/msg/ros_msg
+    src/msg/rs_msg
+    src/utility
+    ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  rclcpp_components_register_nodes(hesai_ros_driver_component "hesai_ros_driver::HesaiRosDriverComponent")
+  install(TARGETS hesai_ros_driver_component
+          ARCHIVE DESTINATION lib
+          LIBRARY DESTINATION lib
+          RUNTIME DESTINATION bin)
+
   install(TARGETS
           hesai_ros_driver_node
           DESTINATION lib/${PROJECT_NAME})

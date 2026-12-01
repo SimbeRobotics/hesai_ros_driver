@@ -45,6 +45,7 @@
 #include <chrono>
 #include <string>
 #include <functional>
+#include <stdexcept>
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
 
@@ -61,6 +62,8 @@ public:
   virtual ~SourceDriver();
   SourceDriver(SourceType src_type) {};
   void SpinRos2(){rclcpp::spin(this->node_ptr_);}
+  // Publish on an existing node (e.g. a composable node) instead of creating one in Init
+  void UseNode(std::shared_ptr<rclcpp::Node> node) { node_ptr_ = node; }
   std::shared_ptr<rclcpp::Node> node_ptr_;
   std::shared_ptr<HesaiLidarSdk<LidarPointXYZIRT>> driver_ptr_;
 protected:
@@ -118,6 +121,8 @@ protected:
 
   //spin thread while Receive data from ROS topic
   boost::thread* subscription_spin_thread_;
+  // Put the lidar in standby when the driver stops (lidar_udp_type/standby_on_stop)
+  bool standby_on_stop_ = false;
 };
 inline void SourceDriver::Init(const YAML::Node& config)
 {
@@ -125,8 +130,11 @@ inline void SourceDriver::Init(const YAML::Node& config)
   DriveYamlParam yaml_param;
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
+  YamlRead<bool>(config["driver"]["lidar_udp_type"], "standby_on_stop", standby_on_stop_, false);
 
-  node_ptr_.reset(new rclcpp::Node("hesai_ros_driver_node"));
+  if (!node_ptr_) {
+    node_ptr_.reset(new rclcpp::Node("hesai_ros_driver_node"));
+  }
   if (driver_param.input_param.send_point_cloud_ros) {
     pub_ = node_ptr_->create_publisher<sensor_msgs::msg::PointCloud2>(driver_param.input_param.ros_send_point_topic, 10);
   }
@@ -201,7 +209,7 @@ inline void SourceDriver::Init(const YAML::Node& config)
   if (!driver_ptr_->Init(driver_param))
   {
     std::cout << "Driver Initialize Error...." << std::endl;
-    exit(-1);
+    throw std::runtime_error("Hesai driver failed to initialize");
   }
 }
 
@@ -217,6 +225,14 @@ inline SourceDriver::~SourceDriver()
 
 inline void SourceDriver::Stop()
 {
+  if (standby_on_stop_ && driver_ptr_->lidar_ptr_ && driver_ptr_->lidar_ptr_->ptc_client_) {
+    if (driver_ptr_->lidar_ptr_->ptc_client_->SetStandbyMode(1)) {
+      RCLCPP_INFO(node_ptr_->get_logger(), "Lidar put in standby");
+    } else {
+      RCLCPP_WARN(node_ptr_->get_logger(), "Could not put the lidar in standby");
+    }
+    standby_on_stop_ = false;
+  }
   driver_ptr_->Stop();
 }
 
