@@ -243,7 +243,8 @@ inline void SourceDriver::SendPacket(const UdpFrame_t& msg, double timestamp)
 
 inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg)
 {
-  pub_->publish(ToRosMsg(msg, frame_id_));
+  // Moved into a unique_ptr: intra-process subscribers then share the cloud instead of each getting a copy
+  pub_->publish(std::make_unique<sensor_msgs::msg::PointCloud2>(ToRosMsg(msg, frame_id_)));
 }
 
 inline void SourceDriver::SendCorrection(const u8Array_t& msg)
