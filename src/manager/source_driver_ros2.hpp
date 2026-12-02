@@ -230,11 +230,8 @@ inline void SourceDriver::Init(const YAML::Node& config)
   YamlRead<std::string>(config["driver"], "deskew_velocity_topic", deskew_velocity_topic, "");
   if (deskew_ && !deskew_velocity_topic.empty()) {
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_ptr_->get_clock());
-    // Static only: the lidar's pose on the base is fixed, and the full /tf stream would cost a decode per transform
-    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(
-        *tf_buffer_, node_ptr_, false, tf2_ros::DynamicListenerQoS(), tf2_ros::StaticListenerQoS(),
-        tf2_ros::detail::get_default_transform_listener_sub_options<std::allocator<void>>(),
-        tf2_ros::detail::get_default_transform_listener_static_sub_options<std::allocator<void>>(), true);
+    // Not static only: the base frame the wheels report in (base_footprint_tilted) hangs off a dynamic IMU-tilt transform
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_, node_ptr_, false);
     velocity_sub_ = node_ptr_->create_subscription<nav_msgs::msg::Odometry>(
         deskew_velocity_topic, rclcpp::SensorDataQoS(), [this](nav_msgs::msg::Odometry::ConstSharedPtr odom) {
           std::lock_guard<std::mutex> lock(velocity_mutex_);
