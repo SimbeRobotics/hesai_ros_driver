@@ -480,33 +480,48 @@ class GeneralParser {
       // The first  and second packet do not need split frame
       return false;
     }
-    if (param.rotation_flag > 0) {
-      if (this->last_azimuth_- azimuth > division)
-      {
-        if (frame_start_azimuth_uint16_ > this->last_azimuth_ || frame_start_azimuth_uint16_ <= azimuth) {
-          return true;
-        } 
-        return false;
-      }  
-      if (this->last_azimuth_ < azimuth && this->last_azimuth_ < frame_start_azimuth_uint16_ 
-          && azimuth >= frame_start_azimuth_uint16_) {
+    const int32_t full_circle = 360 * kResolutionInt;
+    for (int slice = 0; slice < param.slices_per_rotation; ++slice) {
+      int32_t boundary = (frame_start_azimuth_uint16_ + slice * full_circle / param.slices_per_rotation) % full_circle;
+      if (IsAzimuthCrossed(azimuth, boundary, division, param.rotation_flag > 0)) {
         return true;
       }
-      return false;
-    } else {
-      if (azimuth - this->last_azimuth_ > division)
-      {
-        if (frame_start_azimuth_uint16_ < this->last_azimuth_ || frame_start_azimuth_uint16_ >= azimuth) {
-          return true;
-        } 
-        return false;
-      }  
-      if (this->last_azimuth_ > azimuth && this->last_azimuth_ > frame_start_azimuth_uint16_ 
-          && azimuth <= frame_start_azimuth_uint16_) {
-        return true;
-      }
-      return false;
     }
+    return false;
+  }
+
+  // whether the lidar turned past boundary between the last packet and this one
+  bool IsAzimuthCrossed(int32_t azimuth, int32_t boundary, int32_t division, bool positive_rotation) const {
+    if (positive_rotation) {
+      if (this->last_azimuth_ - azimuth > division) {
+        return boundary > this->last_azimuth_ || boundary <= azimuth;
+      }
+      return this->last_azimuth_ < azimuth && this->last_azimuth_ < boundary && azimuth >= boundary;
+    }
+    if (azimuth - this->last_azimuth_ > division) {
+      return boundary < this->last_azimuth_ || boundary >= azimuth;
+    }
+    return this->last_azimuth_ > azimuth && this->last_azimuth_ > boundary && azimuth <= boundary;
+  }
+
+  // Moves a lidar clock time onto the receive clock. The offset is the smallest (arrival - lidar time) of the last one to
+  // two windows, the least delayed packet, so times keep the lidar's spacing without arrival jitter and follow clock drift.
+  uint64_t LidarTimeOnRecvClock(uint64_t lidar_time_us, uint64_t recv_time_us) {
+    if (lidar_time_us == 0) return recv_time_us;
+    int64_t offset_us = static_cast<int64_t>(recv_time_us) - static_cast<int64_t>(lidar_time_us);
+    bool clock_jumped = std::llabs(offset_us - clock_offset_us_) > kClockOffsetJumpUs;
+    if (clock_offset_window_start_us_ == 0 || clock_jumped) {
+      clock_offset_window_start_us_ = recv_time_us;
+      previous_window_min_offset_us_ = offset_us;
+      window_min_offset_us_ = offset_us;
+    } else if (recv_time_us - clock_offset_window_start_us_ > kClockOffsetWindowUs) {
+      clock_offset_window_start_us_ = recv_time_us;
+      previous_window_min_offset_us_ = window_min_offset_us_;
+      window_min_offset_us_ = offset_us;
+    }
+    window_min_offset_us_ = std::min(window_min_offset_us_, offset_us);
+    clock_offset_us_ = std::min(previous_window_min_offset_us_, window_min_offset_us_);
+    return lidar_time_us + clock_offset_us_;
   }
 
   // In ComputeXYZI, thread-safely count the number of packets that have been parsed
@@ -803,6 +818,12 @@ class GeneralParser {
   int rotation_flag;
   std::string lidar_type_;
   uint16_t frame_start_azimuth_uint16_;
+  static constexpr uint64_t kClockOffsetWindowUs = 1000000;
+  static constexpr int64_t kClockOffsetJumpUs = 1000000;  // a lidar or host clock step, far beyond any arrival delay
+  uint64_t clock_offset_window_start_us_ = 0;
+  int64_t clock_offset_us_ = 0;
+  int64_t window_min_offset_us_ = 0;
+  int64_t previous_window_min_offset_us_ = 0;
   LidarOpticalCenter optical_center;
   RemakeConfig default_remake_config;
   LastUtcTime last_utc_time;

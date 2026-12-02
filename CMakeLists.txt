@@ -134,6 +134,10 @@ if($ENV{ROS_VERSION} MATCHES "2")
     find_package(rosidl_default_generators REQUIRED)
     find_package(builtin_interfaces REQUIRED)
     find_package(std_msgs REQUIRED)
+    find_package(nav_msgs REQUIRED)
+    find_package(tf2_ros REQUIRED)
+    find_package(Eigen3 REQUIRED)
+    include_directories(${EIGEN3_INCLUDE_DIR})
     
     rosidl_generate_interfaces(${PROJECT_NAME}
       "msg/msg_ros2/UdpPacket.msg"
@@ -256,6 +260,8 @@ if($ENV{ROS_VERSION} MATCHES "2")
     "std_msgs" 
     "sensor_msgs"
     "rclcpp_action"
+    "nav_msgs"
+    "tf2_ros"
     # "tf2_geometry_msgs"
     )
   else()
@@ -267,6 +273,8 @@ if($ENV{ROS_VERSION} MATCHES "2")
       std_msgs
       sensor_msgs
       rclcpp_action
+      nav_msgs
+      tf2_ros
     )
     foreach(dependency IN LISTS ROS2_TARGET_DEPENDENCIES)
       if(DEFINED ${dependency}_TARGETS AND NOT "${${dependency}_TARGETS}" STREQUAL "")
@@ -300,7 +308,9 @@ if($ENV{ROS_VERSION} MATCHES "2")
     rclcpp::rclcpp
     rclcpp_components::component
     ${sensor_msgs_TARGETS}
-    ${std_msgs_TARGETS})
+    ${std_msgs_TARGETS}
+    ${nav_msgs_TARGETS}
+    tf2_ros::tf2_ros)
   if(COMMAND rosidl_get_typesupport_target)
     target_link_libraries(hesai_ros_driver_component "${cpp_typesupport_target}")
   else()

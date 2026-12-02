@@ -56,6 +56,8 @@ enum UseTimestampType
 {
   point_cloud_timestamp = 0,
   sdk_recv_timestamp = 1,
+  // the lidar's own point times, moved onto the host clock by the lowest-latency packet's arrival time
+  lidar_timestamp_on_recv_clock = 2,
 };
 
 ///< LiDAR decoder parameter
@@ -72,6 +74,8 @@ typedef struct DecoderParam
   //start a new frame when lidar azimuth greater than frame_start_azimuth
   //range:[0-360), set frame_start_azimuth less than 0 if you do want to use it
   float frame_start_azimuth = 0;
+  // split each rotation into this many equal azimuth slices, the first starting at frame_start_azimuth
+  int slices_per_rotation = 1;
   // enable the udp packet loss detection tool
   // it forbiddens parser udp packet while trun on this tool
   bool enable_packet_loss_tool = false;
@@ -79,6 +83,7 @@ typedef struct DecoderParam
   bool packet_timeloss_tool_continue = false;
   // 0 use point cloud timestamp
   // 1 use sdk receive timestamp
+  // 2 use point cloud timestamp moved onto the sdk receive clock
   uint16_t use_timestamp_type = point_cloud_timestamp;
   int fov_start = -1;
   int fov_end = -1;

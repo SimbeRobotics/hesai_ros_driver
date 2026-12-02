@@ -197,6 +197,7 @@ struct FrameDecodeParam {
   bool use_cuda;
   float frame_frequency;
   float default_frame_frequency;
+  int slices_per_rotation;
 
   FrameDecodeParam() {
     use_timestamp_type = 0;
@@ -216,6 +217,7 @@ struct FrameDecodeParam {
     use_cuda = false;
     frame_frequency = -1;
     default_frame_frequency = DEFAULT_MAX_MULTI_FRAME_NUM;
+    slices_per_rotation = 1;
   }
   void UpdateRotation(int rotation) {
     if (abs(rotation_flag) == 10240) return;
@@ -247,6 +249,10 @@ struct FrameDecodeParam {
     if (default_frame_frequency == 0) {
       default_frame_frequency = DEFAULT_MAX_MULTI_FRAME_NUM;
       LogError("default_frame_frequency cannot be 0, reset to %f\n", default_frame_frequency);
+    }
+    slices_per_rotation = std::max(1, std::min(param.decoder_param.slices_per_rotation, 36));
+    if (slices_per_rotation != param.decoder_param.slices_per_rotation) {
+      LogError("slices_per_rotation must be 1 to 36, clamped to %d", slices_per_rotation);
     }
   }
 

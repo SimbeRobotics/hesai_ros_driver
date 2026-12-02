@@ -33,7 +33,15 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/u_int8_multi_array.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <array>
+#include <cmath>
+#include <mutex>
 #include <sstream>
+#include <vector>
+#include <nav_msgs/msg/odometry.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include "scan_deskew.hpp"
 #include <hesai_ros_driver/msg/udp_frame.hpp>
 #include <hesai_ros_driver/msg/udp_packet.hpp>
 #include <hesai_ros_driver/msg/ptp.hpp>
@@ -123,7 +131,38 @@ protected:
   boost::thread* subscription_spin_thread_;
   // Put the lidar in standby when the driver stops (lidar_udp_type/standby_on_stop)
   bool standby_on_stop_ = false;
+  // Per-channel range error in meters (driver/range_offsets, indexed by ring), removed along each beam from range_offset_origin
+  std::vector<float> range_offsets_;
+  std::array<float, 3> range_offset_origin_{0.0f, 0.0f, 0.0f};
+  void CorrectRange(LidarPointXYZIRT& point) const;
+  // Motion correction (driver/deskew): rotation from the lidar's gyro, translation from driver/deskew_velocity_topic when set
+  bool deskew_ = false;
+  bool publish_imu_ = false;
+  hesai_ros_driver::ScanDeskew scan_deskew_;
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr velocity_sub_;
+  std::mutex velocity_mutex_;
+  Eigen::Vector3d base_velocity_ = Eigen::Vector3d::Zero();
+  std::string base_frame_;
+  double velocity_time_ = 0.0;
+  void HandleImu(const LidarImuData& msg);
+  bool PrepareDeskew(double start_time, double end_time);
+  Eigen::Vector3d SensorVelocity(double start_time, double end_time);
 };
+inline void SourceDriver::CorrectRange(LidarPointXYZIRT& point) const
+{
+  if (point.ring >= range_offsets_.size() || range_offsets_[point.ring] == 0.0f) return;
+  const float dx = point.x - range_offset_origin_[0];
+  const float dy = point.y - range_offset_origin_[1];
+  const float dz = point.z - range_offset_origin_[2];
+  const float range = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (range < 1e-3f) return;
+  const float scale = range_offsets_[point.ring] / range;
+  point.x -= dx * scale;
+  point.y -= dy * scale;
+  point.z -= dz * scale;
+}
 inline void SourceDriver::Init(const YAML::Node& config)
 {
   DriverParam driver_param;
@@ -131,6 +170,13 @@ inline void SourceDriver::Init(const YAML::Node& config)
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
   YamlRead<bool>(config["driver"]["lidar_udp_type"], "standby_on_stop", standby_on_stop_, false);
+  if (config["driver"]["range_offsets"]) {
+    range_offsets_ = config["driver"]["range_offsets"].as<std::vector<float>>();
+  }
+  if (config["driver"]["range_offset_origin"]) {
+    const std::vector<float> origin = config["driver"]["range_offset_origin"].as<std::vector<float>>();
+    if (origin.size() == 3) std::copy(origin.begin(), origin.end(), range_offset_origin_.begin());
+  }
 
   if (!node_ptr_) {
     node_ptr_.reset(new rclcpp::Node("hesai_ros_driver_node"));
@@ -179,6 +225,24 @@ inline void SourceDriver::Init(const YAML::Node& config)
     driver_param.decoder_param.enable_udp_thread = false;
     subscription_spin_thread_ = new boost::thread(boost::bind(&SourceDriver::SpinRos2,this));
   }
+  YamlRead<bool>(config["driver"], "deskew", deskew_, false);
+  std::string deskew_velocity_topic;
+  YamlRead<std::string>(config["driver"], "deskew_velocity_topic", deskew_velocity_topic, "");
+  if (deskew_ && !deskew_velocity_topic.empty()) {
+    tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_ptr_->get_clock());
+    // Static only: the lidar's pose on the base is fixed, and the full /tf stream would cost a decode per transform
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(
+        *tf_buffer_, node_ptr_, false, tf2_ros::DynamicListenerQoS(), tf2_ros::StaticListenerQoS(),
+        tf2_ros::detail::get_default_transform_listener_sub_options<std::allocator<void>>(),
+        tf2_ros::detail::get_default_transform_listener_static_sub_options<std::allocator<void>>(), true);
+    velocity_sub_ = node_ptr_->create_subscription<nav_msgs::msg::Odometry>(
+        deskew_velocity_topic, rclcpp::SensorDataQoS(), [this](nav_msgs::msg::Odometry::ConstSharedPtr odom) {
+          std::lock_guard<std::mutex> lock(velocity_mutex_);
+          base_velocity_ = Eigen::Vector3d(odom->twist.twist.linear.x, odom->twist.twist.linear.y, odom->twist.twist.linear.z);
+          base_frame_ = odom->child_frame_id;
+          velocity_time_ = rclcpp::Time(odom->header.stamp).seconds();
+        });
+  }
   driver_ptr_.reset(new HesaiLidarSdk<LidarPointXYZIRT>());
   driver_param.decoder_param.enable_parser_thread = true;
   if (driver_param.input_param.send_point_cloud_ros) {
@@ -186,8 +250,9 @@ inline void SourceDriver::Init(const YAML::Node& config)
       this->SendPointCloud(frame);  
     });  
   }
-  if (driver_param.input_param.send_imu_ros) {
-    driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendImuConfig, this, std::placeholders::_1));
+  publish_imu_ = driver_param.input_param.send_imu_ros;
+  if (publish_imu_ || deskew_) {
+    driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::HandleImu, this, std::placeholders::_1));
   }
   if (driver_param.input_param.send_packet_ros) {
     driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendPacket, this, std::placeholders::_1, std::placeholders::_2)) ;
@@ -267,6 +332,48 @@ inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
   imu_pub_->publish(ToRosMsg(msg));
 }
 
+// Called on the SDK's parser thread, which also builds and sends each frame, so the gyro needs no lock
+inline void SourceDriver::HandleImu(const LidarImuData& msg)
+{
+  if (deskew_) {
+    constexpr double kRadiansPerDegree = M_PI / 180.0;
+    scan_deskew_.AddGyro(msg.timestamp, Eigen::Vector3d(msg.imu_ang_vel_x, msg.imu_ang_vel_y, msg.imu_ang_vel_z) * kRadiansPerDegree);
+  }
+  if (publish_imu_ && imu_pub_) SendImuConfig(msg);
+}
+
+// The lidar's velocity in its own frame from the base's wheel velocity and the gyro turn rate, or zero without a recent velocity
+inline Eigen::Vector3d SourceDriver::SensorVelocity(double start_time, double end_time)
+{
+  if (!tf_buffer_) return Eigen::Vector3d::Zero();
+  Eigen::Vector3d base_velocity;
+  std::string base_frame;
+  {
+    std::lock_guard<std::mutex> lock(velocity_mutex_);
+    if (base_frame_.empty() || std::abs(end_time - velocity_time_) > 0.2) return Eigen::Vector3d::Zero();
+    base_velocity = base_velocity_;
+    base_frame = base_frame_;
+  }
+  try {
+    const auto t = tf_buffer_->lookupTransform(base_frame, frame_id_, tf2::TimePointZero).transform;
+    const Eigen::Quaterniond base_from_sensor(t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z);
+    const Eigen::Vector3d sensor_in_base(t.translation.x, t.translation.y, t.translation.z);
+    const Eigen::Vector3d base_rate = base_from_sensor * scan_deskew_.MeanRate(start_time, end_time);
+    return base_from_sensor.inverse() * (base_velocity + base_rate.cross(sensor_in_base));
+  } catch (const tf2::TransformException& ex) {
+    RCLCPP_WARN_THROTTLE(node_ptr_->get_logger(), *node_ptr_->get_clock(), 5000, "deskew without translation: %s", ex.what());
+    return Eigen::Vector3d::Zero();
+  }
+}
+
+inline bool SourceDriver::PrepareDeskew(double start_time, double end_time)
+{
+  if (!deskew_) return false;
+  if (scan_deskew_.Prepare(start_time, end_time, SensorVelocity(start_time, end_time))) return true;
+  RCLCPP_WARN_THROTTLE(node_ptr_->get_logger(), *node_ptr_->get_clock(), 5000, "not deskewing: the lidar's gyro does not cover the scan");
+  return false;
+}
+
 inline void SourceDriver::SendPacketOneByOne(const UdpPacket& msg, double timestamp)
 {
   every_pkt_pub_->publish(ToRosMsg(msg, timestamp));
@@ -306,9 +413,12 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   sensor_msgs::PointCloud2Iterator<float> iter_intensity_(ros_msg, "intensity");
   sensor_msgs::PointCloud2Iterator<uint16_t> iter_ring_(ros_msg, "ring");
   sensor_msgs::PointCloud2Iterator<double> iter_timestamp_(ros_msg, "timestamp");
+  const bool deskewed = PrepareDeskew(frame_start_timestamp, frame_end_timestamp);
   for (size_t i = 0; i < points_number; i++)
   {
     LidarPointXYZIRT point = pPoints[i];
+    CorrectRange(point);
+    if (deskewed) scan_deskew_.Apply(point.timestamp, point.x, point.y, point.z);
     *iter_x_ = point.x;
     *iter_y_ = point.y;
     *iter_z_ = point.z;
@@ -325,12 +435,15 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   // RCLCPP_DEBUG(node_ptr_->get_logger(), "HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
   RCLCPP_DEBUG(node_ptr_->get_logger(), "%s frame:%d points:%u packet:%d start time:%lf end time:%lf\n", prefix, frame_index, points_number, packet_number, frame_start_timestamp, frame_end_timestamp);
   std::cout.flush();
-  auto sec = (uint64_t)floor(frame_start_timestamp);
+  // A slice is stamped when it ends, so it is out as soon as its last point is: no point is newer than its stamp
+  // Deskewed points are seen from the sensor at the scan's end; a slice is stamped when it ends, so no point is newer than its stamp
+  double stamp = (deskewed || frame.fParam.slices_per_rotation > 1) ? frame_end_timestamp : frame_start_timestamp;
+  auto sec = (uint64_t)floor(stamp);
   if (sec <= std::numeric_limits<int32_t>::max()) {
-    ros_msg.header.stamp.sec = (uint32_t)floor(frame_start_timestamp);
-    ros_msg.header.stamp.nanosec = (uint32_t)round((frame_start_timestamp - ros_msg.header.stamp.sec) * 1e9);
+    ros_msg.header.stamp.sec = (uint32_t)sec;
+    ros_msg.header.stamp.nanosec = (uint32_t)round((stamp - ros_msg.header.stamp.sec) * 1e9);
   } else {
-    RCLCPP_ERROR(node_ptr_->get_logger(), "does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", frame_start_timestamp);
+    RCLCPP_ERROR(node_ptr_->get_logger(), "does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", stamp);
   }
   ros_msg.header.frame_id = frame_id_;
   return ros_msg;
@@ -408,12 +521,17 @@ inline sensor_msgs::msg::Imu SourceDriver::ToRosMsg(const LidarImuData &imu_conf
     RCLCPP_ERROR(node_ptr_->get_logger(), "does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", imu_config_.timestamp);
   }
   ros_msg.header.frame_id = frame_id_;
-  ros_msg.linear_acceleration.x = (imu_config_.imu_accel_x);
-  ros_msg.linear_acceleration.y = (imu_config_.imu_accel_y);
-  ros_msg.linear_acceleration.z = (imu_config_.imu_accel_z);
-  ros_msg.angular_velocity.x = (imu_config_.imu_ang_vel_x);
-  ros_msg.angular_velocity.y = (imu_config_.imu_ang_vel_y);
-  ros_msg.angular_velocity.z = (imu_config_.imu_ang_vel_z);
+  // The SDK reports g and deg/s; sensor_msgs/Imu is m/s^2 and rad/s (REP 103)
+  constexpr double kStandardGravity = 9.80665;
+  constexpr double kRadiansPerDegree = M_PI / 180.0;
+  ros_msg.linear_acceleration.x = imu_config_.imu_accel_x * kStandardGravity;
+  ros_msg.linear_acceleration.y = imu_config_.imu_accel_y * kStandardGravity;
+  ros_msg.linear_acceleration.z = imu_config_.imu_accel_z * kStandardGravity;
+  ros_msg.angular_velocity.x = imu_config_.imu_ang_vel_x * kRadiansPerDegree;
+  ros_msg.angular_velocity.y = imu_config_.imu_ang_vel_y * kRadiansPerDegree;
+  ros_msg.angular_velocity.z = imu_config_.imu_ang_vel_z * kRadiansPerDegree;
+  // No orientation estimate (REP 145)
+  ros_msg.orientation_covariance[0] = -1.0;
   return ros_msg;
 }
 

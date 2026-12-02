@@ -609,6 +609,9 @@ int Udp1_4Parser<T_Point>::DecodePacket(LidarDecodedFrame<T_Point> &frame, const
 
   if (frame.fParam.use_timestamp_type == 0) {
     frame.packetData[packet_index_use].t.sensor_timestamp = pTail->GetMicroLidarTimeU64(this->last_utc_time);
+  } else if (frame.fParam.use_timestamp_type == lidar_timestamp_on_recv_clock) {
+    frame.packetData[packet_index_use].t.sensor_timestamp =
+        this->LidarTimeOnRecvClock(pTail->GetMicroLidarTimeU64(this->last_utc_time), udpPacket.recv_timestamp);
   } else {
     frame.packetData[packet_index_use].t.sensor_timestamp = udpPacket.recv_timestamp;
   }
