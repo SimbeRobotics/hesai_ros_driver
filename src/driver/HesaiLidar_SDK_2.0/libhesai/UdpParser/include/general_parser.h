@@ -632,7 +632,7 @@ class GeneralParser {
   }
 
   // Statistical packet loss data
-  void CalPktLoss(uint32_t PacketSeqnum, FrameDecodeParam param) {
+  void CalPktLoss(uint32_t PacketSeqnum, const FrameDecodeParam& param) {
     if (param.enable_packet_loss_tool_ == false) {
       return;
     }
@@ -671,7 +671,7 @@ class GeneralParser {
     this->seqnum_loss_message_.last_seqnum = PacketSeqnum;
   }
 
-  void CalPktTimeLoss(uint64_t PacketTimestamp, FrameDecodeParam param) {
+  void CalPktTimeLoss(uint64_t PacketTimestamp, const FrameDecodeParam& param) {
     if(param.enable_packet_timeloss_tool_ == false){
       return;
     } 

@@ -28,6 +28,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 #include <string>
+#include <vector>
 #include "logger.h"  
 #include "hs_com.h"
 namespace hesai
@@ -88,6 +89,8 @@ typedef struct DecoderParam
   int fov_start = -1;
   int fov_end = -1;
   bool distance_correction_flag = false;
+  // per-channel range error in meters (indexed by channel), taken off each return along its beam (JT128, OT128, Pandar128 parser)
+  std::vector<float> range_offsets;
   bool xt_spot_correction = false;
   bool et_blooming_filter_flag = false;
   RemakeConfig remake_config;

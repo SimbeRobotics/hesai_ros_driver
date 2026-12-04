@@ -37,7 +37,28 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sstream>
 #include <iostream>
 #include <cstring>
+#include <algorithm>
+#ifdef __linux__
+#include <netinet/udp.h>
+#endif
 using namespace hesai::lidar;
+
+#ifdef __linux__
+namespace {
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+// Datagrams per recvmmsg call; with GRO each one can hold many lidar packets
+constexpr size_t kBatchDatagrams = 64;
+constexpr size_t kGroBatchDatagrams = 16;
+// Room for any datagram on a 1500 MTU link, or for the largest UDP payload once GRO coalesces them
+constexpr size_t kDatagramSize = 2048;
+constexpr size_t kGroDatagramSize = 65536;
+}  // namespace
+#endif
 SocketSource::SocketSource(const uint16_t port, const std::string& localIp, const std::string& multicastIp) {
   client_ip_.clear();
   udp_port_ = port;
@@ -64,6 +85,10 @@ void SocketSource::Close() {
 #endif
     udp_sock_ = -1;
   }
+#ifdef __linux__
+  pending_.clear();
+  next_pending_ = 0;
+#endif
 }
 
 
@@ -154,6 +179,9 @@ bool SocketSource::Open() {
   int32_t rcvBufSize = kUDPBufferSize;
   setsockopt(udp_sock_, SOL_SOCKET, SO_RCVBUF, (char*)&rcvBufSize,
       sizeof(rcvBufSize));
+#ifdef __linux__
+  SetUpBatch();
+#endif
 
   if(multicast_ip_ != ""){
     struct ip_mreq mreq;                    
@@ -207,6 +235,107 @@ int SocketSource::Send(uint8_t* u8Buf, uint16_t u16Len, int flags) {
 
 bool isTimeout = false;
 
+#ifdef __linux__
+void SocketSource::SetUpBatch() {
+  int on = 1;
+  gro_ = setsockopt(udp_sock_, SOL_UDP, UDP_GRO, &on, sizeof(on)) == 0;
+  const size_t datagrams = gro_ ? kGroBatchDatagrams : kBatchDatagrams;
+  batch_slot_size_ = gro_ ? kGroDatagramSize : kDatagramSize;
+  const size_t control_size = CMSG_SPACE(sizeof(int));
+  batch_buffer_.assign(datagrams * batch_slot_size_, 0);
+  batch_control_.assign(datagrams * control_size, 0);
+  batch_messages_.assign(datagrams, mmsghdr{});
+  batch_iovecs_.assign(datagrams, iovec{});
+  batch_addresses_.assign(datagrams, sockaddr_in{});
+  for (size_t i = 0; i < datagrams; ++i) {
+    batch_iovecs_[i].iov_base = batch_buffer_.data() + i * batch_slot_size_;
+    batch_iovecs_[i].iov_len = batch_slot_size_;
+    batch_messages_[i].msg_hdr.msg_iov = &batch_iovecs_[i];
+    batch_messages_[i].msg_hdr.msg_iovlen = 1;
+  }
+  pending_.clear();
+  pending_.reserve(gro_ ? datagrams * (kGroDatagramSize / 1000) : datagrams);
+  next_pending_ = 0;
+  LogInfo("SocketSource: port %u receives up to %zu datagrams per call, GRO %s", udp_port_, datagrams, gro_ ? "on" : "off");
+}
+
+bool SocketSource::ReceiveBatch(int flags) {
+  const size_t control_size = CMSG_SPACE(sizeof(int));
+  for (size_t i = 0; i < batch_messages_.size(); ++i) {
+    msghdr& header = batch_messages_[i].msg_hdr;
+    header.msg_name = &batch_addresses_[i];
+    header.msg_namelen = sizeof(sockaddr_in);
+    header.msg_control = gro_ ? batch_control_.data() + i * control_size : nullptr;
+    header.msg_controllen = gro_ ? control_size : 0;
+    header.msg_flags = 0;
+  }
+  const int received = recvmmsg(udp_sock_, batch_messages_.data(), static_cast<unsigned int>(batch_messages_.size()), flags | MSG_DONTWAIT, nullptr);
+  pending_.clear();
+  next_pending_ = 0;
+  if (received <= 0) return false;
+  for (int i = 0; i < received; ++i) {
+    const msghdr& header = batch_messages_[i].msg_hdr;
+    const uint8_t* data = static_cast<const uint8_t*>(batch_iovecs_[i].iov_base);
+    const size_t length = std::min<size_t>(batch_messages_[i].msg_len, batch_slot_size_);
+    size_t segment_size = length;
+    for (const cmsghdr* cmsg = CMSG_FIRSTHDR(&header); gro_ && cmsg != nullptr; cmsg = CMSG_NXTHDR(const_cast<msghdr*>(&header), const_cast<cmsghdr*>(cmsg))) {
+      if (cmsg->cmsg_level == SOL_UDP && cmsg->cmsg_type == UDP_GRO) {
+        int gso_size = 0;
+        std::memcpy(&gso_size, CMSG_DATA(cmsg), sizeof(gso_size));
+        if (gso_size > 0) segment_size = static_cast<size_t>(gso_size);
+      }
+    }
+    const uint32_t ip = batch_addresses_[i].sin_addr.s_addr;
+    const uint16_t port = ntohs(batch_addresses_[i].sin_port);
+    if (segment_size == 0 || segment_size >= length) {
+      pending_.push_back({data, static_cast<uint16_t>(std::min<size_t>(length, UINT16_MAX)), ip, port});
+      continue;
+    }
+    for (size_t offset = 0; offset < length; offset += segment_size) {
+      pending_.push_back({data + offset, static_cast<uint16_t>(std::min(segment_size, length - offset)), ip, port});
+    }
+  }
+  return true;
+}
+
+// Linux: datagrams come in batches (recvmmsg, GRO when the kernel offers it) and are handed out one per call; the rest as before
+int SocketSource::Receive(UdpPacket& udpPacket, uint16_t u16Len, int flags,
+                       int iTimeout) {
+  if (!IsOpened() && !Open()) return -1;
+  if (next_pending_ >= pending_.size()) {
+    if (!is_select_) {
+      if (!ReceiveBatch(flags)) {
+        is_select_ = true;
+        return -1;
+      }
+    } else {
+      fd_set rfd;
+      FD_ZERO(&rfd);
+      FD_SET(udp_sock_, &rfd);
+      timeval timeout;
+      timeout.tv_sec = 0;
+      timeout.tv_usec = iTimeout;
+      int cnt = select(udp_sock_ + 1, &rfd, NULL, NULL, &timeout);
+      if (cnt == 0) {
+        udpPacket.is_timeout = true;
+        return 0;
+      }
+      if (cnt < 0) {
+        LogWarning("Select timeout error");
+        return -1;
+      }
+      is_select_ = false;
+      if (!ReceiveBatch(flags)) return -1;
+    }
+  }
+  const PendingDatagram& datagram = pending_[next_pending_++];
+  const uint16_t len = std::min(datagram.len, u16Len);
+  std::memcpy(udpPacket.buffer, datagram.data, len);
+  udpPacket.ip = datagram.ip;
+  udpPacket.port = datagram.port;
+  return len;
+}
+#else
 int SocketSource::Receive(UdpPacket& udpPacket, uint16_t u16Len, int flags,
                        int iTimeout) {  
   int len = -1;
@@ -253,6 +382,7 @@ int SocketSource::Receive(UdpPacket& udpPacket, uint16_t u16Len, int flags,
 
   return len;
 }
+#endif
 
 void SocketSource::SetSocketBufferSize(uint32_t u32BufSize) {
   setsockopt(udp_sock_, SOL_SOCKET, SO_RCVBUF, (char*)&u32BufSize,

@@ -346,6 +346,28 @@ if($ENV{ROS_VERSION} MATCHES "2")
           src/driver/HesaiLidar_SDK_2.0/correction
           DESTINATION share/${PROJECT_NAME})
 
+  if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_socket_source test/socket_source_test.cpp)
+    target_link_libraries(test_socket_source ${LIB_TARGETS})
+    ament_add_gtest(test_along_beam_decode test/along_beam_decode_test.cpp)
+    target_link_libraries(test_along_beam_decode ${LIB_TARGETS})
+    target_compile_definitions(test_along_beam_decode PRIVATE
+      JT128_CORRECTION_FILE="${CMAKE_CURRENT_SOURCE_DIR}/src/driver/HesaiLidar_SDK_2.0/correction/angle_correction/JT128_Angle Correction File.csv")
+    ament_add_gtest(test_point_cloud_publish test/point_cloud_publish_test.cpp)
+    target_link_libraries(test_point_cloud_publish
+      ${YAML_CPP_LIBRARIES}
+      ${Boost_LIBRARIES}
+      ${LIB_TARGETS}
+      rclcpp::rclcpp
+      ${sensor_msgs_TARGETS}
+      ${std_msgs_TARGETS}
+      ${nav_msgs_TARGETS}
+      tf2_ros::tf2_ros
+      "${cpp_typesupport_target}")
+    target_include_directories(test_point_cloud_publish PRIVATE src/manager src/utility ${CMAKE_CURRENT_BINARY_DIR})
+  endif()
+
   ament_package()
 
 endif($ENV{ROS_VERSION} MATCHES "2")

@@ -28,6 +28,7 @@
   <depend condition="$ROS_VERSION == 2">nav_msgs</depend>
   <depend condition="$ROS_VERSION == 2">tf2_ros</depend>
   <depend condition="$ROS_VERSION == 2">eigen</depend>
+  <test_depend condition="$ROS_VERSION == 2">ament_cmake_gtest</test_depend>
 
   <!-- ROS2 -->
   <member_of_group condition="$ROS_VERSION == 2">rosidl_interface_packages</member_of_group>

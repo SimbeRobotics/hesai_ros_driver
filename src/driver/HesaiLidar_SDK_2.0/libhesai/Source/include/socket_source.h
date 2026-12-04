@@ -38,6 +38,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <stdint.h>
 #include <string>
+#include <vector>
 #include "source.h"
 
 #ifdef _MSC_VER
@@ -56,6 +57,9 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
+#endif
+#ifdef __linux__
+#include <sys/uio.h>
 #endif
 
 namespace hesai
@@ -77,6 +81,27 @@ class SocketSource : public Source{
   virtual void SetSocketBufferSize(uint32_t u32BufSize);
   void SetClientIp(std::string client_ip);
 private:
+#ifdef __linux__
+  // One datagram already received by a batch call, handed out by Receive in arrival order
+  struct PendingDatagram {
+    const uint8_t* data;
+    uint16_t len;
+    uint32_t ip;
+    uint16_t port;
+  };
+  // Receives every datagram the socket holds, up to a batch, in one recvmmsg; GRO-coalesced buffers are split by their segment size
+  bool ReceiveBatch(int flags);
+  void SetUpBatch();
+  bool gro_ = false;
+  size_t batch_slot_size_ = 0;
+  std::vector<uint8_t> batch_buffer_;
+  std::vector<uint8_t> batch_control_;
+  std::vector<struct mmsghdr> batch_messages_;
+  std::vector<struct iovec> batch_iovecs_;
+  std::vector<sockaddr_in> batch_addresses_;
+  std::vector<PendingDatagram> pending_;
+  size_t next_pending_ = 0;
+#endif
   uint16_t udp_port_;
   int udp_sock_;
   bool is_select_;

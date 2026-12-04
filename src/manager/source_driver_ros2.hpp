@@ -29,11 +29,12 @@
  */
 
 #pragma once
+#include <malloc.h>
 #include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/u_int8_multi_array.hpp>
 #include <sensor_msgs/msg/imu.hpp>
-#include <array>
+#include <sensor_msgs/msg/temperature.hpp>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -42,6 +43,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
+#include "cloud_layout.hpp"
 #include "scan_deskew.hpp"
 #include <hesai_ros_driver/msg/udp_frame.hpp>
 #include <hesai_ros_driver/msg/udp_packet.hpp>
@@ -104,8 +106,6 @@ protected:
   std_msgs::msg::UInt8MultiArray ToRosMsg(const u8Array_t& correction_string);
   // Convert double[512] to float64[512]
   hesai_ros_driver::msg::Firetime ToRosMsg(const double *firetime_correction_);
-  // Convert point clouds into ROS messages
-  sensor_msgs::msg::PointCloud2 ToRosMsg(const LidarDecodedFrame<LidarPointXYZIRT>& frame, const std::string& frame_id, bool deskew = true);
   // Convert packets into ROS messages
   hesai_ros_driver::msg::UdpFrame ToRosMsg(const UdpFrame_t& ros_msg, double timestamp);
   hesai_ros_driver::msg::UdpPacket ToRosMsg(const UdpPacket& ros_msg, double timestamp);
@@ -126,16 +126,15 @@ protected:
   rclcpp::Publisher<hesai_ros_driver::msg::LossPacket>::SharedPtr loss_pub_;
   rclcpp::Publisher<hesai_ros_driver::msg::Ptp>::SharedPtr ptp_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
+  // IMU temperature from the same packets, on <imu topic>/temperature at most once per second
+  rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr imu_temperature_pub_;
+  double imu_temperature_time_ = 0.0;
   rclcpp::Publisher<hesai_ros_driver::msg::UdpPacket>::SharedPtr every_pkt_pub_;
 
   //spin thread while Receive data from ROS topic
   boost::thread* subscription_spin_thread_;
   // Put the lidar in standby when the driver stops (lidar_udp_type/standby_on_stop)
   bool standby_on_stop_ = false;
-  // Per-channel range error in meters (driver/range_offsets, indexed by ring), removed along each beam from range_offset_origin
-  std::vector<float> range_offsets_;
-  std::array<float, 3> range_offset_origin_{0.0f, 0.0f, 0.0f};
-  void CorrectRange(LidarPointXYZIRT& point) const;
   // Motion correction (driver/deskew): rotation from the lidar's gyro, translation from driver/deskew_velocity_topic when set
   bool deskew_ = false;
   bool publish_imu_ = false;
@@ -154,29 +153,20 @@ protected:
   // the whole rotation, assembled from them, on the point cloud topic as before
   int slices_per_rotation_ = 1;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr slices_pub_;
+  // Points timed from rotation_start_ and not deskewed until the rotation is complete
   sensor_msgs::msg::PointCloud2 rotation_;
   int rotation_slices_ = 0;
   double rotation_start_ = 0.0;
-  void DeskewCloud(sensor_msgs::msg::PointCloud2& cloud, double start_time, double end_time);
-  void AppendToRotation(const sensor_msgs::msg::PointCloud2& slice, double start_time);
+  size_t rotation_reserve_bytes_ = 0;
+  void WritePoints(const LidarPointXYZIRT* points, size_t count, sensor_msgs::msg::PointCloud2& cloud, bool deskew, double stamp);
+  void AppendSlice(const LidarPointXYZIRT* points, size_t count, sensor_msgs::msg::PointCloud2* slice, bool deskew_slice,
+                   double slice_stamp);
+  void FinishRotation(double end_time);
 };
 inline void SetStamp(sensor_msgs::msg::PointCloud2& cloud, double seconds)
 {
   cloud.header.stamp.sec = static_cast<int32_t>(std::floor(seconds));
   cloud.header.stamp.nanosec = static_cast<uint32_t>(std::round((seconds - std::floor(seconds)) * 1e9));
-}
-inline void SourceDriver::CorrectRange(LidarPointXYZIRT& point) const
-{
-  if (point.ring >= range_offsets_.size() || range_offsets_[point.ring] == 0.0f) return;
-  const float dx = point.x - range_offset_origin_[0];
-  const float dy = point.y - range_offset_origin_[1];
-  const float dz = point.z - range_offset_origin_[2];
-  const float range = std::sqrt(dx * dx + dy * dy + dz * dz);
-  if (range < 1e-3f) return;
-  const float scale = range_offsets_[point.ring] / range;
-  point.x -= dx * scale;
-  point.y -= dy * scale;
-  point.z -= dz * scale;
 }
 inline void SourceDriver::Init(const YAML::Node& config)
 {
@@ -185,12 +175,14 @@ inline void SourceDriver::Init(const YAML::Node& config)
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
   YamlRead<bool>(config["driver"]["lidar_udp_type"], "standby_on_stop", standby_on_stop_, false);
+  // Per-channel range error in meters, indexed by ring: the decoder takes it off each return along its beam
   if (config["driver"]["range_offsets"]) {
-    range_offsets_ = config["driver"]["range_offsets"].as<std::vector<float>>();
+    driver_param.decoder_param.range_offsets = config["driver"]["range_offsets"].as<std::vector<float>>();
   }
-  if (config["driver"]["range_offset_origin"]) {
-    const std::vector<float> origin = config["driver"]["range_offset_origin"].as<std::vector<float>>();
-    if (origin.size() == 3) std::copy(origin.begin(), origin.end(), range_offset_origin_.begin());
+  // Process-wide, for the whole component container: multi-megabyte clouds then reuse heap memory instead of being mmapped,
+  // page-faulted and zeroed by the kernel for every cloud
+  if (mallopt(M_MMAP_THRESHOLD, 64 << 20) != 1 || mallopt(M_TRIM_THRESHOLD, 128 << 20) != 1) {
+    std::cout << "Hesai driver: could not raise the malloc mmap/trim thresholds" << std::endl;
   }
 
   if (!node_ptr_) {
@@ -205,6 +197,8 @@ inline void SourceDriver::Init(const YAML::Node& config)
       imu_queue_size = 200;
     }
     imu_pub_ = node_ptr_->create_publisher<sensor_msgs::msg::Imu>(driver_param.input_param.ros_send_imu_topic, imu_queue_size);
+    imu_temperature_pub_ = node_ptr_->create_publisher<sensor_msgs::msg::Temperature>(
+        driver_param.input_param.ros_send_imu_topic + "/temperature", 10);
   }
 
   if (driver_param.input_param.ros_send_packet_loss_topic != NULL_TOPIC) {
@@ -324,63 +318,105 @@ inline void SourceDriver::SendPacket(const UdpFrame_t& msg, double timestamp)
   pkt_pub_->publish(ToRosMsg(msg, timestamp));
 }
 
-inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg)
+inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& frame)
 {
-  // Moved into a unique_ptr: intra-process subscribers then share the cloud instead of each getting a copy
+  const bool multi = frame.fParam.IsMultiFrameFrequency() != 0;
+  const LidarPointXYZIRT* points = multi ? frame.multi_points : frame.points;
+  const size_t count = multi ? frame.multi_points_num : frame.points_num;
+  const double start_time = multi ? frame.multi_frame_start_timestamp : frame.frame_start_timestamp;
+  const double end_time = multi ? frame.multi_frame_end_timestamp : frame.frame_end_timestamp;
+  RCLCPP_DEBUG(node_ptr_->get_logger(), "%s frame:%d points:%zu packet:%u start time:%lf end time:%lf", multi ? "multi" : "raw",
+               multi ? frame.multi_frame_index : frame.frame_index, count, multi ? frame.multi_packet_num : frame.packet_num, start_time,
+               end_time);
+  // Unique_ptr: intra-process subscribers then share the cloud instead of each getting a copy. A cloud is stamped at its end once
+  // deskewed (every point seen from the sensor there), at its start otherwise
   if (slices_per_rotation_ <= 1) {
-    pub_->publish(std::make_unique<sensor_msgs::msg::PointCloud2>(ToRosMsg(msg, frame_id_)));
+    auto cloud = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    hesai_ros_driver::InitCloud(*cloud, frame_id_);
+    const bool deskew = PrepareDeskew(start_time, end_time);
+    const double stamp = deskew ? end_time : start_time;
+    WritePoints(points, count, *cloud, deskew, stamp);
+    SetStamp(*cloud, stamp);
+    pub_->publish(std::move(cloud));
     return;
   }
-  // Converted once without deskew: the slice is deskewed to its own end, the rotation it joins to the rotation's end
-  sensor_msgs::msg::PointCloud2 slice = ToRosMsg(msg, frame_id_, false);
-  if (slices_pub_) {
-    auto deskewed = std::make_unique<sensor_msgs::msg::PointCloud2>(slice);
-    DeskewCloud(*deskewed, msg.frame_start_timestamp, msg.frame_end_timestamp);
-    slices_pub_->publish(std::move(deskewed));
+  // Any N consecutive slices cover one rotation, so the first rotation after start may begin at any slice boundary
+  if (rotation_slices_ == 0) {
+    hesai_ros_driver::InitCloud(rotation_, frame_id_);
+    rotation_.data.reserve(rotation_reserve_bytes_);
+    rotation_start_ = start_time;
   }
-  AppendToRotation(slice, msg.frame_start_timestamp);
+  std::unique_ptr<sensor_msgs::msg::PointCloud2> slice;
+  bool deskew_slice = false;
+  if (slices_pub_) {
+    slice = std::make_unique<sensor_msgs::msg::PointCloud2>();
+    hesai_ros_driver::InitCloud(*slice, frame_id_);
+    deskew_slice = PrepareDeskew(start_time, end_time);
+  }
+  const double slice_stamp = deskew_slice ? end_time : start_time;
+  AppendSlice(points, count, slice.get(), deskew_slice, slice_stamp);
+  if (slice) {
+    SetStamp(*slice, slice_stamp);
+    slices_pub_->publish(std::move(slice));
+  }
   if (++rotation_slices_ < slices_per_rotation_) return;
-  DeskewCloud(rotation_, rotation_start_, msg.frame_end_timestamp);
+  FinishRotation(end_time);
+  rotation_reserve_bytes_ = std::max(rotation_reserve_bytes_, rotation_.data.size() + rotation_.data.size() / 8);
   pub_->publish(std::make_unique<sensor_msgs::msg::PointCloud2>(std::move(rotation_)));
   rotation_ = sensor_msgs::msg::PointCloud2();
   rotation_slices_ = 0;
 }
 
-// Any N consecutive slices cover one rotation, so the first rotation after start may begin at any slice boundary
-inline void SourceDriver::AppendToRotation(const sensor_msgs::msg::PointCloud2& slice, double start_time)
+// One pass over the decoder's points: each deskewed when asked (PrepareDeskew done) and written whole, timed from stamp
+inline void SourceDriver::WritePoints(const LidarPointXYZIRT* points, size_t count, sensor_msgs::msg::PointCloud2& cloud, bool deskew,
+                                      double stamp)
 {
-  if (rotation_slices_ == 0) {
-    rotation_ = slice;
-    rotation_start_ = start_time;
-    return;
+  uint8_t* out = hesai_ros_driver::AddPoints(cloud, count);
+  for (size_t i = 0; i < count; ++i, out += sizeof(hesai_ros_driver::CloudPoint)) {
+    const LidarPointXYZIRT& in = points[i];
+    hesai_ros_driver::CloudPoint point{
+        in.x, in.y, in.z, static_cast<float>(in.intensity), in.ring, 0, static_cast<float>(in.timestamp - stamp)};
+    if (deskew) scan_deskew_.Apply(in.timestamp, point.x, point.y, point.z);
+    hesai_ros_driver::WritePoint(out, point);
   }
-  rotation_.data.insert(rotation_.data.end(), slice.data.begin(), slice.data.end());
-  rotation_.width += slice.width;
-  rotation_.row_step = rotation_.width * rotation_.point_step;
 }
 
-// Moves every point to the sensor pose at end_time and stamps the cloud then; leaves it at start_time without the gyro
-inline void SourceDriver::DeskewCloud(sensor_msgs::msg::PointCloud2& cloud, double start_time, double end_time)
+// One pass over a slice's points: into the rotation as measured, timed from its start, and into the slice, when there is one,
+// deskewed when asked (PrepareDeskew done) and timed from slice_stamp
+inline void SourceDriver::AppendSlice(const LidarPointXYZIRT* points, size_t count, sensor_msgs::msg::PointCloud2* slice,
+                                      bool deskew_slice, double slice_stamp)
 {
-  if (!PrepareDeskew(start_time, end_time)) {
-    SetStamp(cloud, start_time);
+  uint8_t* rotation_out = hesai_ros_driver::AddPoints(rotation_, count);
+  uint8_t* slice_out = slice ? hesai_ros_driver::AddPoints(*slice, count) : nullptr;
+  for (size_t i = 0; i < count; ++i) {
+    const LidarPointXYZIRT& in = points[i];
+    hesai_ros_driver::CloudPoint point{
+        in.x, in.y, in.z, static_cast<float>(in.intensity), in.ring, 0, static_cast<float>(in.timestamp - rotation_start_)};
+    hesai_ros_driver::WritePoint(rotation_out + i * sizeof(hesai_ros_driver::CloudPoint), point);
+    if (!slice_out) continue;
+    point.time = static_cast<float>(in.timestamp - slice_stamp);
+    if (deskew_slice) scan_deskew_.Apply(in.timestamp, point.x, point.y, point.z);
+    hesai_ros_driver::WritePoint(slice_out + i * sizeof(hesai_ros_driver::CloudPoint), point);
+  }
+}
+
+// Deskews the assembled rotation to end_time in place and retimes it from there; leaves it at rotation_start_ without the gyro
+inline void SourceDriver::FinishRotation(double end_time)
+{
+  if (!PrepareDeskew(rotation_start_, end_time)) {
+    SetStamp(rotation_, rotation_start_);
     return;
   }
-  uint32_t time_offset = 0;
-  for (const auto& field : cloud.fields) {
-    if (field.name == "timestamp") time_offset = field.offset;
+  const float start_from_end = static_cast<float>(rotation_start_ - end_time);
+  uint8_t* data = rotation_.data.data();
+  const size_t count = hesai_ros_driver::PointCount(rotation_);
+  for (size_t i = 0; i < count; ++i, data += sizeof(hesai_ros_driver::CloudPoint)) {
+    hesai_ros_driver::CloudPoint point = hesai_ros_driver::ReadPoint(data);
+    scan_deskew_.Apply(rotation_start_ + point.time, point.x, point.y, point.z);
+    point.time += start_from_end;
+    hesai_ros_driver::WritePoint(data, point);
   }
-  const size_t count = static_cast<size_t>(cloud.width) * cloud.height;
-  for (size_t i = 0; i < count; ++i) {
-    uint8_t* point = cloud.data.data() + i * cloud.point_step;
-    float xyz[3];
-    double time;
-    std::memcpy(xyz, point, sizeof(xyz));
-    std::memcpy(&time, point + time_offset, sizeof(time));
-    scan_deskew_.Apply(time, xyz[0], xyz[1], xyz[2]);
-    std::memcpy(point, xyz, sizeof(xyz));
-  }
-  SetStamp(cloud, end_time);
+  SetStamp(rotation_, end_time);
 }
 
 inline void SourceDriver::SendCorrection(const u8Array_t& msg)
@@ -400,7 +436,15 @@ inline void SourceDriver::SendPTP(const uint8_t& ptp_lock_offset, const u8Array_
 
 inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
 {
-  imu_pub_->publish(ToRosMsg(msg));
+  const auto imu = ToRosMsg(msg);
+  imu_pub_->publish(imu);
+  if (imu_temperature_pub_ && std::isfinite(msg.imu_temperature) && msg.timestamp - imu_temperature_time_ >= 1.0) {
+    imu_temperature_time_ = msg.timestamp;
+    sensor_msgs::msg::Temperature temperature;
+    temperature.header = imu.header;
+    temperature.temperature = msg.imu_temperature;
+    imu_temperature_pub_->publish(temperature);
+  }
 }
 
 // Called on the SDK's parser thread, which also builds and sends each frame, so the gyro needs no lock
@@ -449,77 +493,6 @@ inline void SourceDriver::SendPacketOneByOne(const UdpPacket& msg, double timest
 {
   every_pkt_pub_->publish(ToRosMsg(msg, timestamp));
 }
-inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFrame<LidarPointXYZIRT>& frame, const std::string& frame_id, bool deskew)
-{
-  sensor_msgs::msg::PointCloud2 ros_msg;
-  uint32_t points_number = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.points_num : frame.multi_points_num;
-  uint32_t packet_number = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.packet_num : frame.multi_packet_num;
-  LidarPointXYZIRT *pPoints = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.points : frame.multi_points;
-  int frame_index = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.frame_index : frame.multi_frame_index;
-  double frame_start_timestamp = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.frame_start_timestamp : frame.multi_frame_start_timestamp;
-  double frame_end_timestamp = (frame.fParam.IsMultiFrameFrequency() == 0) ? frame.frame_end_timestamp : frame.multi_frame_end_timestamp;
-  const char *prefix = (frame.fParam.IsMultiFrameFrequency() == 0) ? "raw" : "multi";
-  int fields = 6;
-  ros_msg.fields.clear();
-  ros_msg.fields.reserve(fields);
-  ros_msg.width = points_number; 
-  ros_msg.height = 1; 
-
-  int offset = 0;
-  offset = addPointField(ros_msg, "x", 1, sensor_msgs::msg::PointField::FLOAT32, offset);
-  offset = addPointField(ros_msg, "y", 1, sensor_msgs::msg::PointField::FLOAT32, offset);
-  offset = addPointField(ros_msg, "z", 1, sensor_msgs::msg::PointField::FLOAT32, offset);
-  offset = addPointField(ros_msg, "intensity", 1, sensor_msgs::msg::PointField::FLOAT32, offset);
-  offset = addPointField(ros_msg, "ring", 1, sensor_msgs::msg::PointField::UINT16, offset);
-  offset = addPointField(ros_msg, "timestamp", 1, sensor_msgs::msg::PointField::FLOAT64, offset);
-
-  ros_msg.point_step = offset;
-  ros_msg.row_step = ros_msg.width * ros_msg.point_step;
-  ros_msg.is_dense = false;
-  ros_msg.data.resize(points_number * ros_msg.point_step);
-
-  sensor_msgs::PointCloud2Iterator<float> iter_x_(ros_msg, "x");
-  sensor_msgs::PointCloud2Iterator<float> iter_y_(ros_msg, "y");
-  sensor_msgs::PointCloud2Iterator<float> iter_z_(ros_msg, "z");
-  sensor_msgs::PointCloud2Iterator<float> iter_intensity_(ros_msg, "intensity");
-  sensor_msgs::PointCloud2Iterator<uint16_t> iter_ring_(ros_msg, "ring");
-  sensor_msgs::PointCloud2Iterator<double> iter_timestamp_(ros_msg, "timestamp");
-  const bool deskewed = deskew && PrepareDeskew(frame_start_timestamp, frame_end_timestamp);
-  for (size_t i = 0; i < points_number; i++)
-  {
-    LidarPointXYZIRT point = pPoints[i];
-    CorrectRange(point);
-    if (deskewed) scan_deskew_.Apply(point.timestamp, point.x, point.y, point.z);
-    *iter_x_ = point.x;
-    *iter_y_ = point.y;
-    *iter_z_ = point.z;
-    *iter_intensity_ = point.intensity;
-    *iter_ring_ = point.ring;
-    *iter_timestamp_ = point.timestamp;
-    ++iter_x_;
-    ++iter_y_;
-    ++iter_z_;
-    ++iter_intensity_;
-    ++iter_ring_;
-    ++iter_timestamp_;   
-  }
-  // RCLCPP_DEBUG(node_ptr_->get_logger(), "HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
-  RCLCPP_DEBUG(node_ptr_->get_logger(), "%s frame:%d points:%u packet:%d start time:%lf end time:%lf\n", prefix, frame_index, points_number, packet_number, frame_start_timestamp, frame_end_timestamp);
-  std::cout.flush();
-  // A slice is stamped when it ends, so it is out as soon as its last point is: no point is newer than its stamp
-  // Deskewed points are seen from the sensor at the scan's end; a slice is stamped when it ends, so no point is newer than its stamp
-  double stamp = (deskewed || frame.fParam.slices_per_rotation > 1) ? frame_end_timestamp : frame_start_timestamp;
-  auto sec = (uint64_t)floor(stamp);
-  if (sec <= std::numeric_limits<int32_t>::max()) {
-    ros_msg.header.stamp.sec = (uint32_t)sec;
-    ros_msg.header.stamp.nanosec = (uint32_t)round((stamp - ros_msg.header.stamp.sec) * 1e9);
-  } else {
-    RCLCPP_ERROR(node_ptr_->get_logger(), "does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", stamp);
-  }
-  ros_msg.header.frame_id = frame_id_;
-  return ros_msg;
-}
-
 inline hesai_ros_driver::msg::UdpPacket SourceDriver::ToRosMsg(const UdpPacket& ros_msg, double timestamp) {
   hesai_ros_driver::msg::UdpPacket rawpacket;
   rawpacket.size = ros_msg.packet_len;

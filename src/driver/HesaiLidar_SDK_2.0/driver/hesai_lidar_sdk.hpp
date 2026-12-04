@@ -373,7 +373,7 @@ public:
           if (lidar_ptr_->frame_.fParam.use_cuda == false) {
             lidar_ptr_->ComputeXYZI(packet_index);
           }
-          udp_packet_frame.emplace_back(packet);
+          if (pkt_cb_) udp_packet_frame.emplace_back(packet);
           packet_index++;
         }
       }
@@ -383,7 +383,7 @@ public:
           if (lidar_ptr_->frame_.fParam.use_cuda == false) {
             lidar_ptr_->ComputeXYZI(packet_index);
           }
-          udp_packet_frame.emplace_back(packet);
+          if (pkt_cb_) udp_packet_frame.emplace_back(packet);
           packet_index++;
         } 
 

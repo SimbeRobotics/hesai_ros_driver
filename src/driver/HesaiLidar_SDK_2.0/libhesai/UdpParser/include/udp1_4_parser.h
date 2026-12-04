@@ -35,6 +35,8 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef UDP1_4_PARSER_H_
 #define UDP1_4_PARSER_H_
 
+#include <atomic>
+#include <mutex>
 #include "general_parser.h"
 #include "udp_protocol_v1_4.h"
 namespace hesai
@@ -63,6 +65,21 @@ class Udp1_4Parser : public GeneralParser<T_Point> {
  private:
   int GetFiretimes(int laserId, uint8_t optMode, uint8_t angleState, float dist);
   pandarN::FiretimesPandarN firetimes;
+
+  // Unit beam direction of a channel at zero rotor azimuth, from the angle correction
+  struct BeamDirection {
+    float x;
+    float y;
+    float z;
+  };
+  // JT128 with distance correction, when nothing needs the corrected angles of a point: each return is placed along its beam
+  // from the optical center and turned by the rotor azimuth, the same point the angle round trip (atan2, asin) arrives at
+  bool CanPlaceAlongBeam(const FrameDecodeParam& param) const;
+  const BeamDirection* BeamDirections();
+  BeamDirection beam_directions_[DEFAULT_MAX_LASER_NUM];
+  std::mutex beam_directions_mutex_;
+  // correction_load_sequence_num_ + 1 of the correction the directions were computed from, 0 before the first
+  std::atomic<uint32_t> beam_directions_sequence_{0};
 };
 }  // namespace lidar
 }  // namespace hesai
@@ -382,6 +399,35 @@ double Udp1_4Parser<T_Point>::GetFiretimesCorrection(int laserId, double speed, 
 }
 
 template<typename T_Point>
+bool Udp1_4Parser<T_Point>::CanPlaceAlongBeam(const FrameDecodeParam& param) const {
+  constexpr bool point_has_corrected_angles = PANDAR_HAS_MEMBER(T_Point, azimuthCalib) || PANDAR_HAS_MEMBER(T_Point, elevationCalib) ||
+                                              PANDAR_HAS_MEMBER(T_Point, distance);
+  return !point_has_corrected_angles && this->lidar_type_ == STR_OTHER && this->get_correction_file_ && param.distance_correction_flag &&
+         !param.remake_config.flag && param.config.multi_fov_filter_ranges.empty() && param.config.channel_fov_filter.empty() &&
+         (param.config.fov_start == -1 || param.config.fov_end == -1);
+}
+
+template<typename T_Point>
+const typename Udp1_4Parser<T_Point>::BeamDirection* Udp1_4Parser<T_Point>::BeamDirections() {
+  const uint32_t sequence = this->correction_load_sequence_num_ + 1;
+  if (beam_directions_sequence_.load(std::memory_order_acquire) != sequence) {
+    std::lock_guard<std::mutex> lock(beam_directions_mutex_);
+    if (beam_directions_sequence_.load(std::memory_order_relaxed) != sequence) {
+      for (int channel = 0; channel < DEFAULT_MAX_LASER_NUM; ++channel) {
+        int azimuth = doubleToInt(this->correction.azimuth[channel] * kAllFineResolutionFloat);
+        int elevation = doubleToInt(this->correction.elevation[channel] * kAllFineResolutionFloat);
+        this->CircleRevise(azimuth);
+        this->CircleRevise(elevation);
+        beam_directions_[channel] = {this->cos_all_angle_[elevation] * this->sin_all_angle_[azimuth],
+                                     this->cos_all_angle_[elevation] * this->cos_all_angle_[azimuth], this->sin_all_angle_[elevation]};
+      }
+      beam_directions_sequence_.store(sequence, std::memory_order_release);
+    }
+  }
+  return beam_directions_;
+}
+
+template<typename T_Point>
 int Udp1_4Parser<T_Point>::ComputeXYZI(LidarDecodedFrame<T_Point> &frame, uint32_t packet_index) {
   if (packet_index >= frame.maxPacketPerFrame || frame.point_cloud_raw_data == nullptr) {
     LogFatal("packet_index(%d) out of %d. or data ptr is nullptr", packet_index, frame.maxPacketPerFrame);
@@ -403,6 +449,9 @@ int Udp1_4Parser<T_Point>::ComputeXYZI(LidarDecodedFrame<T_Point> &frame, uint32
   int point_index = packet_index * frame.per_points_num;
   int point_num = 0;
   auto& packetData = frame.packetData[packet_index];
+  const bool along_beam = CanPlaceAlongBeam(frame.fParam);
+  const BeamDirection* beams = along_beam ? BeamDirections() : nullptr;
+  const std::vector<float>& range_offsets = frame.fParam.range_offsets;
   int32_t block_ns_offset = 0;
   for (int blockid = 0; blockid < frame.block_num; blockid++) {
     int current_block_echo_count = ((pHeader->GetEchoCount() > 0 && pHeader->GetEchoNum() > 0) ?
@@ -461,27 +510,43 @@ int Udp1_4Parser<T_Point>::ComputeXYZI(LidarDecodedFrame<T_Point> &frame, uint32
           doubleToInt(GetFiretimesCorrection(channel_index, pTail->GetMotorSpeed() * (this->lidar_type_ != STR_OTHER ? 1.0 : 0.1), 
           pTail->getOperationMode(), angleState, distance) * kAllFineResolutionInt);
       }
-      if (this->get_correction_file_) {
-        int azimuth_coll = doubleToInt(this->correction.azimuth[channel_index] * kAllFineResolutionFloat);
-        int elevation_corr = doubleToInt(this->correction.elevation[channel_index] * kAllFineResolutionFloat);
-        if (frame.fParam.distance_correction_flag) {
-          GeneralParser<T_Point>::GetDistanceCorrection(this->optical_center, azimuth_coll, elevation_corr, distance, this->lidar_type_ != STR_OTHER ? GeometricCenter : OpticalCenter);
-        }
-        elevation = elevation_corr;
-        azimuth += azimuth_coll;
-      } 
-      this->CircleRevise(azimuth);
-      this->CircleRevise(elevation);
-      if (this->IsChannelFovFilter(azimuth / kAllFineResolutionInt, channel_index, frame.fParam) == 1) continue;
+      // Below this the SDK leaves a return uncorrected: no return, or one too close to be real
+      const bool is_return = distance > 0.09f;
+      if (is_return && static_cast<size_t>(channel_index) < range_offsets.size()) distance -= range_offsets[channel_index];
+      float x, y, z;
+      if (along_beam) {
+        const BeamDirection& beam = beams[channel_index];
+        const float beam_x = distance * beam.x + (is_return ? this->optical_center.x : 0.0f);
+        const float beam_y = distance * beam.y + (is_return ? this->optical_center.y : 0.0f);
+        this->CircleRevise(azimuth);
+        const float sin_azimuth = this->sin_all_angle_[azimuth];
+        const float cos_azimuth = this->cos_all_angle_[azimuth];
+        x = beam_x * cos_azimuth + beam_y * sin_azimuth;
+        y = beam_y * cos_azimuth - beam_x * sin_azimuth;
+        z = distance * beam.z + (is_return ? this->optical_center.z : 0.0f);
+      } else {
+        if (this->get_correction_file_) {
+          int azimuth_coll = doubleToInt(this->correction.azimuth[channel_index] * kAllFineResolutionFloat);
+          int elevation_corr = doubleToInt(this->correction.elevation[channel_index] * kAllFineResolutionFloat);
+          if (frame.fParam.distance_correction_flag) {
+            GeneralParser<T_Point>::GetDistanceCorrection(this->optical_center, azimuth_coll, elevation_corr, distance, this->lidar_type_ != STR_OTHER ? GeometricCenter : OpticalCenter);
+          }
+          elevation = elevation_corr;
+          azimuth += azimuth_coll;
+        } 
+        this->CircleRevise(azimuth);
+        this->CircleRevise(elevation);
+        if (this->IsChannelFovFilter(azimuth / kAllFineResolutionInt, channel_index, frame.fParam) == 1) continue;
+        float xyDistance = distance * this->cos_all_angle_[(elevation)];
+        x = xyDistance * this->sin_all_angle_[(azimuth)];
+        y = xyDistance * this->cos_all_angle_[(azimuth)];
+        z = distance * this->sin_all_angle_[(elevation)];
+      }
       
       uint64_t timestamp = packetData.t.sensor_timestamp * kMicrosecondToNanosecondInt;
       if (this->get_firetime_file_) {
         timestamp += block_ns_offset + GetFiretimes(channel_index, pTail->getOperationMode(), angleState, pChnUnit->GetDistance() * frame.distance_unit);
       }
-      float xyDistance = distance * this->cos_all_angle_[(elevation)];
-      float x = xyDistance * this->sin_all_angle_[(azimuth)];
-      float y = xyDistance * this->cos_all_angle_[(azimuth)];
-      float z = distance * this->sin_all_angle_[(elevation)];
       this->TransformPoint(x, y, z, frame.fParam.transform);
       int point_index_rerank = point_index + point_num; 
       GeneralParser<T_Point>::DoRemake(azimuth, elevation, channel_index, frame.fParam.remake_config, point_index_rerank); 
@@ -631,6 +696,7 @@ int Udp1_4Parser<T_Point>::DecodePacket(LidarDecodedFrame<T_Point> &frame, const
     frame.imu_config.imu_ang_vel_x = pTailImu->GetIMUXAngVel();
     frame.imu_config.imu_ang_vel_y = pTailImu->GetIMUYAngVel();
     frame.imu_config.imu_ang_vel_z = pTailImu->GetIMUZAngVel();
+    frame.imu_config.imu_temperature = pTailImu->GetIMUTemperature();
     frame.imu_config.flag = true;
   }
   else {

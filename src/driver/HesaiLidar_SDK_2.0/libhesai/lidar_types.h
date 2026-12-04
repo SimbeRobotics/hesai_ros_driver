@@ -144,6 +144,7 @@ struct LidarImuData {
   double imu_ang_vel_x;
   double imu_ang_vel_y;
   double imu_ang_vel_z;
+  double imu_temperature;  // deg C
   bool flag;
   LidarImuData() {
     flag = false;
@@ -154,6 +155,7 @@ struct LidarImuData {
     imu_ang_vel_x = -1;
     imu_ang_vel_y = -1;
     imu_ang_vel_z = -1;
+    imu_temperature = std::nan("");
   }
 
   bool isSameImuValue(const LidarImuData& other) const {
@@ -198,6 +200,7 @@ struct FrameDecodeParam {
   float frame_frequency;
   float default_frame_frequency;
   int slices_per_rotation;
+  std::vector<float> range_offsets;
 
   FrameDecodeParam() {
     use_timestamp_type = 0;
@@ -230,6 +233,7 @@ struct FrameDecodeParam {
     firetimes_flag = true;
     dcf_flag = true;
     distance_correction_flag = param.decoder_param.distance_correction_flag;
+    range_offsets = param.decoder_param.range_offsets;
     xt_spot_correction = param.decoder_param.xt_spot_correction;
     config.fov_start = param.decoder_param.fov_start;
     config.fov_end = param.decoder_param.fov_end;
